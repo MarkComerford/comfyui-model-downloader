@@ -33,7 +33,7 @@ if ! command -v aria2c &> /dev/null; then
 fi
 
 # -------------------------------------------------------------------------
-# Check & configure Hugging Face Fast Transfer (Rust backend via hf_transfer)
+# Check & configure Hugging Face Fast Transfer (High-performance Rust backend via hf_xet / hf_transfer)
 # -------------------------------------------------------------------------
 USE_HF_TRANSFER="${USE_HF_TRANSFER:-1}"
 HF_TRANSFER_AVAILABLE=0
@@ -47,18 +47,18 @@ if [ "$USE_HF_TRANSFER" = "1" ]; then
     fi
 
     if [ -n "$PY_CMD" ]; then
-        # Ensure hf_transfer and huggingface_hub are installed
-        if ! $PY_CMD -c "import hf_transfer, huggingface_hub" &>/dev/null; then
-            echo "Installing hf_transfer and huggingface_hub for fast HF downloads..."
-            pip install -q hf_transfer "huggingface_hub[cli]" > /dev/null 2>&1 || true
+        # Ensure hf_xet / hf_transfer and huggingface_hub are installed
+        if ! $PY_CMD -c "import huggingface_hub" &>/dev/null; then
+            echo "Installing hf_xet and huggingface_hub for high-performance HF downloads..."
+            pip install -q -U "huggingface_hub[cli,hf_xet]" hf_xet > /dev/null 2>&1 || true
         fi
 
-        if $PY_CMD -c "import hf_transfer, huggingface_hub" &>/dev/null; then
+        if $PY_CMD -c "import huggingface_hub" &>/dev/null; then
             HF_TRANSFER_AVAILABLE=1
-            export HF_HUB_ENABLE_HF_TRANSFER=1
-            echo "=== Hugging Face Fast Transfer (Rust) is ACTIVE ==="
+            export HF_XET_HIGH_PERFORMANCE=1
+            echo "=== Hugging Face Fast Transfer (High Performance) is ACTIVE ==="
         else
-            echo "=== Note: hf_transfer not available; will use optimized aria2c for HF ==="
+            echo "=== Note: Hugging Face hub library not available; using optimized aria2c for HF ==="
         fi
     fi
 fi
@@ -73,6 +73,12 @@ download_hf_fast() {
     $PY_CMD - << 'EOF' "$repo_id" "$remote_path" "$revision" "$target_dir" "$dest_filename"
 import os
 import sys
+import warnings
+
+# Suppress legacy deprecation notice if older hub or environment flags are present
+warnings.filterwarnings("ignore", category=FutureWarning)
+os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+
 from huggingface_hub import hf_hub_download
 
 repo_id = sys.argv[1]
@@ -82,7 +88,6 @@ target_dir = sys.argv[4]
 target_filename = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else os.path.basename(remote_path)
 token = os.environ.get("HF_TOKEN") or None
 
-os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 os.makedirs(target_dir, exist_ok=True)
 
 downloaded_file = hf_hub_download(
