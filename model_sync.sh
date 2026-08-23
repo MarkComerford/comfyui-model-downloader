@@ -122,6 +122,10 @@ if ! aria2c --file-allocation=falloc --dry-run=true http://localhost >/dev/null 
     ALLOCATION_METHOD="none"
 fi
 
+FAILED_DOWNLOADS=()
+SUCCESSFUL_COUNT=0
+SKIPPED_COUNT=0
+
 while IFS='|' read -r model_type url filename || [ -n "$model_type" ]; do
     # Strip Windows carriage returns (\r) and trim whitespace
     model_type="$(echo "${model_type}" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
@@ -154,6 +158,7 @@ while IFS='|' read -r model_type url filename || [ -n "$model_type" ]; do
         TARGET_PATH="$TARGET_DIR/$filename"
         if [ -f "$TARGET_PATH" ]; then
             echo "[Skip] Already exists: $TARGET_SUBDIR/$filename"
+            SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
             continue
         fi
     fi
@@ -172,6 +177,7 @@ while IFS='|' read -r model_type url filename || [ -n "$model_type" ]; do
         echo "--> [HF-FastTransfer] Downloading $HF_REPO/$HF_PATH (rev: $HF_REV) -> $TARGET_SUBDIR/$TARGET_NAME"
         if download_hf_fast "$HF_REPO" "$HF_PATH" "$HF_REV" "$TARGET_DIR" "$TARGET_NAME"; then
             DOWNLOADED_VIA_HF=1
+            SUCCESSFUL_COUNT=$((SUCCESSFUL_COUNT + 1))
         else
             echo "[Warning] HF fast transfer failed, falling back to aria2c..."
         fi
@@ -187,8 +193,10 @@ while IFS='|' read -r model_type url filename || [ -n "$model_type" ]; do
         if [[ "$DOWNLOAD_URL" =~ huggingface\.co|hf\.co ]] && [ -n "${HF_TOKEN:-}" ]; then
             HEADER_ARGS+=(--header="Authorization: Bearer $HF_TOKEN")
         elif [[ "$DOWNLOAD_URL" =~ civitai\.(com|red) ]] && [ -n "${CIVITAI_TOKEN:-}" ]; then
-            HEADER_ARGS+=(--header="Authorization: Bearer $CIVITAI_TOKEN")
-            # Ensure token is appended to Civitai URL for redirect persistence across CDN domains
+            # NOTE: Do NOT pass Authorization header to aria2 for Civitai!
+            # aria2 forwards Authorization headers across 307 redirects to Cloudflare R2 / AWS S3 presigned URLs,
+            # which causes R2 to reject the request with HTTP 400 Bad Request (conflicting authentication).
+            # Passing ?token= in the query string is the supported Civitai method and works seamlessly with R2.
             if [[ ! "$DOWNLOAD_URL" =~ token= ]]; then
                 if [[ "$DOWNLOAD_URL" == *\?* ]]; then
                     DOWNLOAD_URL="${DOWNLOAD_URL}&token=${CIVITAI_TOKEN}"
@@ -223,9 +231,33 @@ while IFS='|' read -r model_type url filename || [ -n "$model_type" ]; do
         fi
 
         echo "--> [Aria2c] Downloading to $TARGET_SUBDIR/ from: $DOWNLOAD_URL"
-        aria2c "${ARIA_ARGS[@]}" "${HEADER_ARGS[@]}" "$DOWNLOAD_URL"
+        if aria2c "${ARIA_ARGS[@]}" "${HEADER_ARGS[@]}" "$DOWNLOAD_URL"; then
+            SUCCESSFUL_COUNT=$((SUCCESSFUL_COUNT + 1))
+        else
+            echo "❌ [Error] Failed to download: ${filename:-$DOWNLOAD_URL}"
+            FAILED_DOWNLOADS+=("${model_type} | ${url} | ${filename:-unknown}")
+        fi
     fi
 
 done < "$MANIFEST_FILE"
 
-echo "=== Model sync complete ==="
+echo ""
+echo "========================================="
+echo "            SYNC SUMMARY"
+echo "========================================="
+echo " Successfully downloaded : $SUCCESSFUL_COUNT"
+echo " Already existed (skip)  : $SKIPPED_COUNT"
+echo " Failed downloads        : ${#FAILED_DOWNLOADS[@]}"
+
+if [ ${#FAILED_DOWNLOADS[@]} -gt 0 ]; then
+    echo ""
+    echo "The following model(s) failed to download:"
+    for failed_item in "${FAILED_DOWNLOADS[@]}"; do
+        echo "  ❌ $failed_item"
+    done
+    echo "========================================="
+    exit 1
+else
+    echo "========================================="
+    echo "All models synced successfully!"
+fi
