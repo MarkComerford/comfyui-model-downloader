@@ -1,7 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-MANIFEST_FILE="${1:-models.txt}"
+MANIFEST_FILE="${1:-}"
+if [ -z "$MANIFEST_FILE" ]; then
+    if [ -f "model_list.txt" ]; then
+        MANIFEST_FILE="model_list.txt"
+    elif [ -f "models.txt" ]; then
+        MANIFEST_FILE="models.txt"
+    else
+        MANIFEST_FILE="model_list.txt"
+    fi
+fi
+
 COMFY_DIR="${COMFY_DIR:-/workspace/ComfyUI}"
 
 # Auto-detect ComfyUI path if not explicitly set
@@ -22,7 +32,90 @@ if ! command -v aria2c &> /dev/null; then
     apt-get update -qq && apt-get install -y -qq aria2 > /dev/null
 fi
 
+# -------------------------------------------------------------------------
+# Check & configure Hugging Face Fast Transfer (Rust backend via hf_transfer)
+# -------------------------------------------------------------------------
+USE_HF_TRANSFER="${USE_HF_TRANSFER:-1}"
+HF_TRANSFER_AVAILABLE=0
+PY_CMD=""
+
+if [ "$USE_HF_TRANSFER" = "1" ]; then
+    if command -v python3 &> /dev/null; then
+        PY_CMD="python3"
+    elif command -v python &> /dev/null; then
+        PY_CMD="python"
+    fi
+
+    if [ -n "$PY_CMD" ]; then
+        # Ensure hf_transfer and huggingface_hub are installed
+        if ! $PY_CMD -c "import hf_transfer, huggingface_hub" &>/dev/null; then
+            echo "Installing hf_transfer and huggingface_hub for fast HF downloads..."
+            pip install -q hf_transfer "huggingface_hub[cli]" > /dev/null 2>&1 || true
+        fi
+
+        if $PY_CMD -c "import hf_transfer, huggingface_hub" &>/dev/null; then
+            HF_TRANSFER_AVAILABLE=1
+            export HF_HUB_ENABLE_HF_TRANSFER=1
+            echo "=== Hugging Face Fast Transfer (Rust) is ACTIVE ==="
+        else
+            echo "=== Note: hf_transfer not available; will use optimized aria2c for HF ==="
+        fi
+    fi
+fi
+
+download_hf_fast() {
+    local repo_id="$1"
+    local remote_path="$2"
+    local revision="$3"
+    local target_dir="$4"
+    local dest_filename="$5"
+
+    $PY_CMD - << 'EOF' "$repo_id" "$remote_path" "$revision" "$target_dir" "$dest_filename"
+import os
+import sys
+from huggingface_hub import hf_hub_download
+
+repo_id = sys.argv[1]
+remote_path = sys.argv[2]
+revision = sys.argv[3]
+target_dir = sys.argv[4]
+target_filename = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else os.path.basename(remote_path)
+token = os.environ.get("HF_TOKEN") or None
+
+os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+os.makedirs(target_dir, exist_ok=True)
+
+downloaded_file = hf_hub_download(
+    repo_id=repo_id,
+    filename=remote_path,
+    revision=revision,
+    token=token,
+    local_dir=target_dir,
+)
+
+final_path = os.path.join(target_dir, target_filename)
+if os.path.abspath(downloaded_file) != os.path.abspath(final_path):
+    if os.path.exists(final_path):
+        os.remove(final_path)
+    os.replace(downloaded_file, final_path)
+    parent = os.path.dirname(downloaded_file)
+    while parent and os.path.abspath(parent) != os.path.abspath(target_dir):
+        try:
+            os.rmdir(parent)
+            parent = os.path.dirname(parent)
+        except OSError:
+            break
+EOF
+}
+
 echo "=== Syncing models to: $COMFY_DIR/models ==="
+echo "=== Using manifest: $MANIFEST_FILE ==="
+
+# Check file allocation support (falloc is fastest on ext4/XFS, fallback to none for unsupported network FS)
+ALLOCATION_METHOD="falloc"
+if ! aria2c --file-allocation=falloc --dry-run=true http://localhost >/dev/null 2>&1; then
+    ALLOCATION_METHOD="none"
+fi
 
 while IFS='|' read -r model_type url filename || [ -n "$model_type" ]; do
     # Strip Windows carriage returns (\r) and trim whitespace
@@ -38,6 +131,7 @@ while IFS='|' read -r model_type url filename || [ -n "$model_type" ]; do
         checkpoint|checkpoints)                   TARGET_SUBDIR="checkpoints" ;;
         lora|loras)                               TARGET_SUBDIR="loras" ;;
         vae)                                      TARGET_SUBDIR="vae" ;;
+        vae_approx)                               TARGET_SUBDIR="vae_approx" ;;
         unet)                                     TARGET_SUBDIR="unet" ;;
         diffusion_model|diffusion_models)          TARGET_SUBDIR="diffusion_models" ;;
         clip|text_encoders)                       TARGET_SUBDIR="clip" ;;
@@ -50,28 +144,8 @@ while IFS='|' read -r model_type url filename || [ -n "$model_type" ]; do
     TARGET_DIR="$COMFY_DIR/models/$TARGET_SUBDIR"
     mkdir -p "$TARGET_DIR"
 
-    # Build auth headers
-    HEADER_ARGS=()
-    if [[ "$url" =~ huggingface\.co ]] && [ -n "${HF_TOKEN:-}" ]; then
-        HEADER_ARGS+=(--header="Authorization: Bearer $HF_TOKEN")
-    elif [[ "$url" =~ civitai\.com ]] && [ -n "${CIVITAI_TOKEN:-}" ]; then
-        HEADER_ARGS+=(--header="Authorization: Bearer $CIVITAI_TOKEN")
-    fi
-
-    # Aria2 base arguments
-    # --content-disposition-default-utf8 gets real filename from Civitai/HF redirects
-    ARIA_ARGS=(
-        -c
-        -x 16
-        -s 16
-        -k 1M
-        --content-disposition-default-utf8=true
-        --summary-interval=5
-        -d "$TARGET_DIR"
-    )
-
+    # Check if target file already exists
     if [ -n "$filename" ]; then
-        ARIA_ARGS+=(-o "$filename")
         TARGET_PATH="$TARGET_DIR/$filename"
         if [ -f "$TARGET_PATH" ]; then
             echo "[Skip] Already exists: $TARGET_SUBDIR/$filename"
@@ -79,8 +153,73 @@ while IFS='|' read -r model_type url filename || [ -n "$model_type" ]; do
         fi
     fi
 
-    echo "--> Downloading to $TARGET_SUBDIR/ from: $url"
-    aria2c "${ARIA_ARGS[@]}" "${HEADER_ARGS[@]}" "$url"
+    # -------------------------------------------------------------------------
+    # Path A: Fast Hugging Face Transfer (Rust Multi-thread)
+    # -------------------------------------------------------------------------
+    DOWNLOADED_VIA_HF=0
+    if [ "$HF_TRANSFER_AVAILABLE" = "1" ] && [[ "$url" =~ ^https?://(www\.)?(huggingface\.co|hf\.co)/(.+)/(resolve|raw|blob)/([^/]+)/(.+)$ ]]; then
+        HF_REPO="${BASH_REMATCH[3]}"
+        HF_REV="${BASH_REMATCH[5]}"
+        HF_PATH="${BASH_REMATCH[6]}"
+        HF_PATH="${HF_PATH%%\?*}"
+        TARGET_NAME="${filename:-$(basename "$HF_PATH")}"
+
+        echo "--> [HF-FastTransfer] Downloading $HF_REPO/$HF_PATH (rev: $HF_REV) -> $TARGET_SUBDIR/$TARGET_NAME"
+        if download_hf_fast "$HF_REPO" "$HF_PATH" "$HF_REV" "$TARGET_DIR" "$TARGET_NAME"; then
+            DOWNLOADED_VIA_HF=1
+        else
+            echo "[Warning] HF fast transfer failed, falling back to aria2c..."
+        fi
+    fi
+
+    # -------------------------------------------------------------------------
+    # Path B: Optimized Aria2 (Civitai, Mirrored / Fallback Downloads)
+    # -------------------------------------------------------------------------
+    if [ "$DOWNLOADED_VIA_HF" = "0" ]; then
+        HEADER_ARGS=()
+        DOWNLOAD_URL="$url"
+
+        if [[ "$DOWNLOAD_URL" =~ huggingface\.co|hf\.co ]] && [ -n "${HF_TOKEN:-}" ]; then
+            HEADER_ARGS+=(--header="Authorization: Bearer $HF_TOKEN")
+        elif [[ "$DOWNLOAD_URL" =~ civitai\.(com|red) ]] && [ -n "${CIVITAI_TOKEN:-}" ]; then
+            HEADER_ARGS+=(--header="Authorization: Bearer $CIVITAI_TOKEN")
+            # Ensure token is appended to Civitai URL for redirect persistence across CDN domains
+            if [[ ! "$DOWNLOAD_URL" =~ token= ]]; then
+                if [[ "$DOWNLOAD_URL" == *\?* ]]; then
+                    DOWNLOAD_URL="${DOWNLOAD_URL}&token=${CIVITAI_TOKEN}"
+                else
+                    DOWNLOAD_URL="${DOWNLOAD_URL}?token=${CIVITAI_TOKEN}"
+                fi
+            fi
+        fi
+
+        # High-performance Aria2 arguments optimized for RunPod cloud storage & high-bandwidth connections
+        ARIA_ARGS=(
+            -c
+            -x 16
+            -s 16
+            -k 10M
+            --file-allocation="$ALLOCATION_METHOD"
+            --disk-cache=128M
+            --optimize-concurrent-downloads=true
+            --max-tries=5
+            --retry-wait=2
+            --timeout=30
+            --connect-timeout=15
+            --auto-file-renaming=false
+            --allow-overwrite=true
+            --content-disposition-default-utf8=true
+            --summary-interval=5
+            -d "$TARGET_DIR"
+        )
+
+        if [ -n "$filename" ]; then
+            ARIA_ARGS+=(-o "$filename")
+        fi
+
+        echo "--> [Aria2c] Downloading to $TARGET_SUBDIR/ from: $DOWNLOAD_URL"
+        aria2c "${ARIA_ARGS[@]}" "${HEADER_ARGS[@]}" "$DOWNLOAD_URL"
+    fi
 
 done < "$MANIFEST_FILE"
 
